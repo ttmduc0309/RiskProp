@@ -1,8 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import os
 import copy
+import json
 import numpy as np
 import pandas as pd
+from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 from collections import OrderedDict
 from mmengine.evaluator import BaseMetric
@@ -32,6 +34,41 @@ class AnticipationMetric(BaseMetric):
         self.submission_file = submission_file
         self.submission_template = submission_template
         self.epoch = None
+        self.diagnostics_dir = None
+
+    def set_diagnostics_dir(self, diagnostics_dir):
+        self.diagnostics_dir = Path(diagnostics_dir) if diagnostics_dir else None
+
+    def _write_validation_predictions(self, results):
+        if self.diagnostics_dir is None or self.epoch is None:
+            return
+        validation_results = [
+            result for result in results if result["is_val"] and not result["is_test"]
+        ]
+        if not validation_results:
+            return
+
+        self.diagnostics_dir.mkdir(parents=True, exist_ok=True)
+        output_path = self.diagnostics_dir / (
+            f"validation_predictions_epoch_{int(self.epoch):03d}.jsonl"
+        )
+        temporary_path = output_path.with_suffix(output_path.suffix + ".tmp")
+        with temporary_path.open("w", encoding="utf-8") as output:
+            for result in validation_results:
+                row = {
+                    "epoch": int(self.epoch),
+                    "video_id": str(result["video_id"]),
+                    "dataset": result["dataset"],
+                    "target": bool(result["target"]),
+                    "frame_indices": np.asarray(result["frame_inds"]).reshape(-1).tolist(),
+                    "risk_scores": np.asarray(result["pred"]).reshape(-1).astype(float).tolist(),
+                    "abnormal_start_frame": result["abnormal_start_frame"],
+                    "accident_frame": result["accident_frame"],
+                    "abnormal_start_index": result["abnormal_start_ind"],
+                    "accident_index": result["accident_ind"],
+                }
+                output.write(json.dumps(row, sort_keys=True) + "\n")
+        temporary_path.replace(output_path)
 
     def process(self, data_batch: Sequence[Tuple[Any, Dict]], data_samples: Sequence[Dict]) -> None:
         """Process one batch of data samples and data_samples. The processed
@@ -93,6 +130,7 @@ class AnticipationMetric(BaseMetric):
         accident_inds = [x["accident_ind"] for x in results if x["is_val"]]
         if len(preds) > 0:
             eval_results.update(self.calculate(preds, targets, abnormal_start_inds, accident_inds, "@"))
+            self._write_validation_predictions(results)
 
         test_results = [x for x in results if x["dataset"] == "nexar" and x["is_test"]]
         if self.submission_file and test_results:

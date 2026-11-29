@@ -229,7 +229,7 @@ class AnticipationHead(BaseHead):
         return loss_total
 
     @staticmethod
-    def _future_frame_regularization_loss(cls_scores, data_samples):
+    def _future_frame_regularization_loss(cls_scores, data_samples, diagnostics=None):
         """Apply FFR only to accident (positive) sequences.
 
         The next-frame prediction is a stop-gradient target for the
@@ -240,22 +240,65 @@ class AnticipationHead(BaseHead):
             index for index, data_sample in enumerate(data_samples)
             if bool(data_sample.target)
         ]
+        positive_samples = []
         if positive_indices and cls_scores.shape[1] >= 2:
             positive_scores = cls_scores[positive_indices]
-            local_sum = (
-                positive_scores[:, 1:].detach() - positive_scores[:, :-1]
-            ).square().mean(dim=1).sum()
+            detached_scores = positive_scores.detach()
+            deltas = detached_scores[:, 1:] - detached_scores[:, :-1]
+            loss_deltas = positive_scores[:, 1:].detach() - positive_scores[:, :-1]
+            per_video_ffr = loss_deltas.square().mean(dim=1)
+            local_sum = per_video_ffr.sum()
+            if diagnostics is not None:
+                for index, sample_index in enumerate(positive_indices):
+                    sample_deltas = deltas[index]
+                    positive_samples.append(
+                        {
+                            "sample_index": sample_index,
+                            "ffr_raw": per_video_ffr[index].detach(),
+                            "logits": detached_scores[index],
+                            "logits_min": detached_scores[index].amin(),
+                            "logits_max": detached_scores[index].amax(),
+                            "logits_mean": detached_scores[index].mean(),
+                            "mean_abs_delta": sample_deltas.abs().mean(),
+                            "max_abs_delta": sample_deltas.abs().amax(),
+                            "is_finite": torch.isfinite(detached_scores[index]).all()
+                            & torch.isfinite(per_video_ffr[index]),
+                        }
+                    )
         else:
             local_sum = cls_scores.sum() * 0.0
 
-        # DDP averages gradients across ranks. Scale each local sum by the
-        # world size so the averaged gradient equals the global positive mean.
-        count = torch.tensor(float(len(positive_indices)), device=cls_scores.device)
+        # Reduce numerator and denominator together for diagnostics. The loss
+        # still uses only the global count, so its DDP gradient is unchanged.
+        global_stats = torch.stack(
+            (
+                torch.tensor(
+                    float(len(positive_indices)),
+                    device=cls_scores.device,
+                    dtype=torch.float32,
+                ),
+                local_sum.detach().to(dtype=torch.float32),
+            )
+        )
         world_size = 1
         if dist.is_available() and dist.is_initialized():
-            dist.all_reduce(count, op=dist.ReduceOp.SUM)
+            dist.all_reduce(global_stats, op=dist.ReduceOp.SUM)
             world_size = dist.get_world_size()
-        return local_sum * world_size / count.clamp_min(1)
+        global_count = global_stats[0]
+        if diagnostics is not None:
+            diagnostics.update(
+                {
+                    "local_positive_count": len(positive_indices),
+                    "global_positive_count": global_count.detach(),
+                    "local_raw_numerator": local_sum.detach(),
+                    "global_raw_numerator": global_stats[1].detach(),
+                    "world_size": world_size,
+                    "positive_samples": positive_samples,
+                }
+            )
+        # DDP averages gradients across ranks. Scale each local sum by the
+        # world size so the averaged gradient equals the global positive mean.
+        return local_sum * world_size / global_count.clamp_min(1)
 
 
     def loss_by_feat(self, cls_scores: torch.Tensor, data_samples: SampleList) -> Dict:
@@ -277,8 +320,12 @@ class AnticipationHead(BaseHead):
             preds, labels = torch.concatenate(preds), torch.concatenate(labels)
 
             loss_cls = self.loss_cls(preds, labels, pos_weight=self.pos_weight)
+            loss_ffr_weight = 1.5
+            ffr_diagnostics = {}
             loss_ffr = self._future_frame_regularization_loss(
-                cls_scores, data_samples)
+                cls_scores, data_samples, diagnostics=ffr_diagnostics)
+            ffr_diagnostics["loss_weight"] = loss_ffr_weight
+            self._attach_ffr_diagnostics(data_samples, ffr_diagnostics)
             #loss_mono = self.monotony_loss(cls_scores, data_samples)
             loss_adaptive = self.adaptive_mono_loss(cls_scores, data_samples)
 
@@ -322,8 +369,12 @@ class AnticipationHead(BaseHead):
             loss_cls = self.loss_cls(cls_scores, labels, pos_weight=self.pos_weight)
             #return dict(loss_cls=loss_cls)
             cls_scores = cls_scores.reshape(len(data_samples), -1)
+            loss_ffr_weight = 1.5
+            ffr_diagnostics = {}
             loss_ffr = self._future_frame_regularization_loss(
-                cls_scores, data_samples)
+                cls_scores, data_samples, diagnostics=ffr_diagnostics)
+            ffr_diagnostics["loss_weight"] = loss_ffr_weight
+            self._attach_ffr_diagnostics(data_samples, ffr_diagnostics)
             loss_adaptive = self.adaptive_mono_loss(cls_scores, data_samples)
 
             # loss weight config
@@ -335,6 +386,39 @@ class AnticipationHead(BaseHead):
                 loss_ffr=loss_ffr * loss_ffr_weight,
                 loss_mono=loss_adaptive * loss_mono_weight
             )
+
+    @staticmethod
+    def _attach_ffr_diagnostics(data_samples, diagnostics):
+        """Attach detached FFR telemetry to samples for the diagnostics hook."""
+        batch_fields = {
+            key: diagnostics[key]
+            for key in (
+                "local_positive_count",
+                "global_positive_count",
+                "local_raw_numerator",
+                "global_raw_numerator",
+                "loss_weight",
+                "world_size",
+            )
+        }
+        sample_fields = {
+            item["sample_index"]: {
+                key: value for key, value in item.items() if key != "sample_index"
+            }
+            for item in diagnostics["positive_samples"]
+        }
+        for index, data_sample in enumerate(data_samples):
+            values = {"riskprop_ffr_batch": batch_fields}
+            if index in sample_fields:
+                values["riskprop_ffr_sample"] = sample_fields[index]
+            if hasattr(data_sample, "set_metainfo"):
+                data_sample.set_metainfo(values)
+            elif isinstance(data_sample, dict):
+                data_sample.setdefault("metainfo", {}).update(values)
+            else:
+                setattr(data_sample, "riskprop_ffr_batch", batch_fields)
+                if index in sample_fields:
+                    setattr(data_sample, "riskprop_ffr_sample", sample_fields[index])
 
 
     def predict_by_feat(self, cls_scores: torch.Tensor, data_samples: SampleList) -> SampleList:

@@ -60,6 +60,28 @@ def test_ffr_returns_differentiable_zero_for_single_frame_sequence():
     assert torch.equal(scores.grad, torch.zeros_like(scores))
 
 
+def test_ffr_can_report_per_video_and_global_diagnostics_without_changing_loss():
+    scores = torch.tensor(
+        [[0.0, 1.0, 3.0], [4.0, -2.0, 7.0]], requires_grad=True)
+    samples = [_sample(True), _sample(False)]
+    diagnostics = {}
+
+    loss = AnticipationHead._future_frame_regularization_loss(
+        scores, samples, diagnostics=diagnostics)
+
+    assert torch.isclose(loss, torch.tensor(2.5))
+    assert diagnostics["local_positive_count"] == 1
+    assert diagnostics["global_positive_count"] == 1
+    assert torch.isclose(diagnostics["global_raw_numerator"], torch.tensor(2.5))
+    assert len(diagnostics["positive_samples"]) == 1
+    positive = diagnostics["positive_samples"][0]
+    assert positive["sample_index"] == 0
+    assert torch.isclose(positive["ffr_raw"], torch.tensor(2.5))
+    assert torch.isclose(positive["max_abs_delta"], torch.tensor(2.0))
+    assert torch.isclose(positive["mean_abs_delta"], torch.tensor(1.5))
+    assert torch.equal(positive["logits"], scores[0].detach())
+
+
 def test_constraint_training_loss_path_uses_masked_ffr():
     head = AnticipationHead(
         num_classes=1,

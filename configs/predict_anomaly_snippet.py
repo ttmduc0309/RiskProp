@@ -90,6 +90,11 @@ algorithm_keys = (
     "frame_dir",
     "filename_tmpl",
     "img_shape",
+    # Preserve spatial augmentation choices for triggered FFR diagnostics.
+    "crop_bbox",
+    "crop_quadruple",
+    "flip",
+    "flip_direction",
     "sample_idx",
     "video_id",
     "type",
@@ -207,7 +212,7 @@ default_hooks = dict(checkpoint=dict(type="CheckpointHook", interval=1, max_keep
 custom_hooks = [
     dict(type="EpochHook"),
     dict(type="AnticipationMetricHook"),
-    dict(type="RunDiagnosticsHook"),
+    dict(type="RunDiagnosticsHook", ffr_detail_threshold=1.0),
 ]
 
 model = dict(

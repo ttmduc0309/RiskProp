@@ -231,12 +231,14 @@ class RunDiagnosticsHook(Hook):
 
     priority = "VERY_LOW"
 
-    def __init__(self):
+    def __init__(self, ffr_detail_threshold=1.0):
+        super().__init__()
         self.diagnostics_dir = None
         self.project_root = Path(__file__).resolve().parents[1]
         self._train_history_lengths = {}
         self._train_epoch_started = None
         self._val_started = None
+        self.ffr_detail_threshold = float(ffr_detail_threshold)
 
     def before_run(self, runner):
         self.diagnostics_dir = Path(runner.log_dir) / "diagnostics"
@@ -290,6 +292,11 @@ class RunDiagnosticsHook(Hook):
         train_cfg = cfg.get("train_cfg", {}) or {}
         metadata = {
             "schema_version": 1,
+            "diagnostics": {
+                "ffr_per_sample": True,
+                "ffr_logit_trajectory_threshold": self.ffr_detail_threshold,
+                "validation_predictions_per_video": True,
+            },
             "run_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "run_name": runner.experiment_name,
             "work_dir": runner.work_dir,
@@ -457,6 +464,76 @@ class RunDiagnosticsHook(Hook):
         return target
 
     @staticmethod
+    def _sample_value(data_sample, key):
+        if isinstance(data_sample, dict):
+            if key in data_sample:
+                return data_sample[key]
+            return data_sample.get("metainfo", {}).get(key)
+        value = getattr(data_sample, key, None)
+        if value is not None:
+            return value
+        metainfo = getattr(data_sample, "metainfo", {}) or {}
+        if key in metainfo:
+            return metainfo[key]
+        if hasattr(data_sample, "get"):
+            try:
+                return data_sample.get(key)
+            except (KeyError, TypeError, AttributeError):
+                pass
+        return None
+
+    @staticmethod
+    def _sampled_frame_indices(data_sample):
+        frame_inds = RunDiagnosticsHook._sample_value(data_sample, "frame_inds")
+        if frame_inds is None:
+            return None
+        if torch.is_tensor(frame_inds):
+            frame_inds = frame_inds.detach().cpu().numpy()
+        frame_inds = np.asarray(frame_inds).reshape(-1)
+        clip_len = RunDiagnosticsHook._sample_value(data_sample, "clip_len")
+        try:
+            clip_len = int(clip_len)
+        except (TypeError, ValueError):
+            clip_len = 0
+        if clip_len > 0 and frame_inds.size % clip_len == 0:
+            frame_inds = frame_inds.reshape(-1, clip_len)
+        return frame_inds.tolist()
+
+    @staticmethod
+    def _clip_end_frame_indices(sampled_frame_indices):
+        if sampled_frame_indices is None:
+            return None
+        if sampled_frame_indices and isinstance(sampled_frame_indices[0], list):
+            return [clip[-1] for clip in sampled_frame_indices]
+        return sampled_frame_indices
+
+    @staticmethod
+    def _ffr_diagnostics(data_sample):
+        if isinstance(data_sample, dict):
+            metainfo = data_sample.get("metainfo", {}) or {}
+            return metainfo.get("riskprop_ffr_sample"), metainfo.get("riskprop_ffr_batch")
+        metainfo = getattr(data_sample, "metainfo", {}) or {}
+        return (
+            getattr(data_sample, "riskprop_ffr_sample", metainfo.get("riskprop_ffr_sample")),
+            getattr(data_sample, "riskprop_ffr_batch", metainfo.get("riskprop_ffr_batch")),
+        )
+
+    @staticmethod
+    def _augmentation_metadata(data_sample):
+        keys = (
+            "crop_bbox",
+            "crop_quadruple",
+            "flip",
+            "flip_direction",
+            "img_shape",
+        )
+        return {
+            key: RunDiagnosticsHook._sample_value(data_sample, key)
+            for key in keys
+            if RunDiagnosticsHook._sample_value(data_sample, key) is not None
+        }
+
+    @staticmethod
     def _scalar(value):
         if torch.is_tensor(value):
             return float(value.detach().cpu().item()) if value.numel() == 1 else None
@@ -467,6 +544,14 @@ class RunDiagnosticsHook(Hook):
         if isinstance(value, (int, float)):
             return float(value)
         return None
+
+    @staticmethod
+    def _learning_rates(runner):
+        optimizer = getattr(runner.optim_wrapper, "optimizer", None)
+        param_groups = getattr(optimizer, "param_groups", None)
+        if not param_groups:
+            return None
+        return [RunDiagnosticsHook._scalar(group.get("lr")) for group in param_groups]
 
     def after_train_iter(self, runner, batch_idx, data_batch=None, outputs=None):
         """Record local loss components and clipping telemetry for each batch."""
@@ -499,6 +584,126 @@ class RunDiagnosticsHook(Hook):
             and grad_norm > clip_threshold
         )
 
+        batch_ffr = None
+        if samples:
+            _, batch_ffr = self._ffr_diagnostics(samples[0])
+        batch_ffr_summary = None
+        if batch_ffr:
+            count_tensor = batch_ffr["global_positive_count"]
+            device = count_tensor.device if torch.is_tensor(count_tensor) else None
+            batch_values = torch.stack(
+                [
+                    torch.as_tensor(batch_ffr[key], device=device, dtype=torch.float32).reshape(())
+                    for key in (
+                        "global_positive_count",
+                        "local_raw_numerator",
+                        "global_raw_numerator",
+                        "loss_weight",
+                    )
+                ]
+            ).detach().cpu().tolist()
+            (
+                global_positive_count,
+                local_raw_numerator,
+                global_raw_numerator,
+                loss_weight,
+            ) = batch_values
+            global_raw_mean = (
+                global_raw_numerator / global_positive_count
+                if global_positive_count and global_raw_numerator is not None
+                else 0.0
+            )
+            batch_ffr_summary = {
+                "local_positive_count": batch_ffr.get("local_positive_count"),
+                "global_positive_count": global_positive_count,
+                "local_raw_numerator": local_raw_numerator,
+                "global_raw_numerator": global_raw_numerator,
+                "global_raw_mean": global_raw_mean,
+                "loss_weight": loss_weight,
+                "global_weighted_mean": global_raw_mean * loss_weight if loss_weight is not None else None,
+                "world_size": batch_ffr.get("world_size"),
+            }
+
+        losses_finite = all(math.isfinite(value) for value in metrics.values())
+        sample_records = []
+        for sample in samples:
+            sample_ffr, _ = self._ffr_diagnostics(sample)
+            if not sample_ffr:
+                continue
+            sample_values = torch.stack(
+                [
+                    sample_ffr[key].to(dtype=torch.float32).reshape(())
+                    for key in (
+                        "ffr_raw",
+                        "logits_min",
+                        "logits_max",
+                        "logits_mean",
+                        "mean_abs_delta",
+                        "max_abs_delta",
+                        "is_finite",
+                    )
+                ]
+            ).detach().cpu().tolist()
+            (
+                raw_ffr,
+                logits_min,
+                logits_max,
+                logits_mean,
+                mean_abs_delta,
+                max_abs_delta,
+                is_finite,
+            ) = sample_values
+            trigger_reasons = []
+            if raw_ffr is not None and raw_ffr >= self.ffr_detail_threshold:
+                trigger_reasons.append("per_sample_ffr_above_threshold")
+            if clipped:
+                trigger_reasons.append("gradient_clipped")
+            if not losses_finite or is_finite == 0.0:
+                trigger_reasons.append("non_finite_value")
+
+            positive_count = (
+                batch_ffr_summary.get("global_positive_count")
+                if batch_ffr_summary
+                else None
+            )
+            loss_weight = batch_ffr_summary.get("loss_weight") if batch_ffr_summary else None
+            normalized_contribution = (
+                raw_ffr / positive_count * loss_weight
+                if raw_ffr is not None and positive_count and loss_weight is not None
+                else None
+            )
+            sampled_frame_indices = self._sampled_frame_indices(sample)
+            record = {
+                "epoch": runner.epoch + 1,
+                "batch_index": batch_idx + 1,
+                "global_iteration": runner.iter,
+                "rank": get_rank(),
+                "video_id": self._sample_value(sample, "video_id"),
+                "sample_idx": self._sample_value(sample, "sample_idx"),
+                "filename": self._sample_value(sample, "filename"),
+                "target": self._sample_target(sample),
+                "sampled_frame_indices": sampled_frame_indices,
+                "clip_end_frame_indices": self._clip_end_frame_indices(
+                    sampled_frame_indices
+                ),
+                "fps": self._sample_value(sample, "fps"),
+                "augmentation": self._augmentation_metadata(sample),
+                "ffr_raw": raw_ffr,
+                "ffr_detail_threshold": self.ffr_detail_threshold,
+                "ffr_global_weighted_contribution": normalized_contribution,
+                "global_positive_count": positive_count,
+                "logits_min": logits_min,
+                "logits_max": logits_max,
+                "logits_mean": logits_mean,
+                "mean_abs_delta": mean_abs_delta,
+                "max_abs_delta": max_abs_delta,
+                "is_finite": is_finite,
+                "trigger_reasons": trigger_reasons,
+            }
+            if trigger_reasons:
+                record["risk_logits"] = sample_ffr.get("logits")
+            sample_records.append(record)
+
         self._append_jsonl(
             self.diagnostics_dir / f"training_batch_metrics_rank_{get_rank()}.jsonl",
             {
@@ -511,11 +716,20 @@ class RunDiagnosticsHook(Hook):
                 "negative_samples": negative_count,
                 "unknown_label_samples": unknown_count,
                 "losses": metrics,
+                "losses_finite": losses_finite,
+                "learning_rates": self._learning_rates(runner),
                 "grad_norm_pre_clip": grad_norm,
                 "grad_clip_threshold": clip_threshold,
                 "grad_was_clipped": clipped if clip_threshold is not None else None,
+                "ffr_batch": batch_ffr_summary,
             },
         )
+        if sample_records:
+            sample_path = (
+                self.diagnostics_dir
+                / f"training_ffr_sample_metrics_rank_{get_rank()}.jsonl"
+            )
+            self._append_jsonl_many(sample_path, sample_records)
 
     def after_train_epoch(self, runner):
         if not is_main_process():
@@ -550,6 +764,11 @@ class RunDiagnosticsHook(Hook):
     def before_val(self, runner):
         if is_main_process():
             self._val_started = time.perf_counter()
+            evaluator = getattr(runner, "val_evaluator", None)
+            for metric in getattr(evaluator, "metrics", []):
+                set_diagnostics_dir = getattr(metric, "set_diagnostics_dir", None)
+                if set_diagnostics_dir is not None:
+                    set_diagnostics_dir(self.diagnostics_dir)
 
     def after_val_epoch(self, runner, metrics=None):
         if not is_main_process():
@@ -601,3 +820,9 @@ class RunDiagnosticsHook(Hook):
     def _append_jsonl(path, value):
         with path.open("a", encoding="utf-8") as output:
             output.write(json.dumps(_json_safe(value), sort_keys=True) + "\n")
+
+    @staticmethod
+    def _append_jsonl_many(path, values):
+        with path.open("a", encoding="utf-8") as output:
+            for value in values:
+                output.write(json.dumps(_json_safe(value), sort_keys=True) + "\n")
