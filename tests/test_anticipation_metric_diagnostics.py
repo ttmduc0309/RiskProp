@@ -24,8 +24,8 @@ def test_validation_metrics_dump_per_video_scores_but_skip_hidden_test(tmp_path,
             "filename_tmpl": None,
             "type": None,
             "frame_inds": frame_inds,
-            "abnormal_start_frame": 8,
-            "accident_frame": 29,
+            "abnormal_start_frame": np.int64(8),
+            "accident_frame": np.int64(29),
             "is_val": True,
             "is_test": False,
         },
@@ -71,3 +71,5 @@ def test_validation_metrics_dump_per_video_scores_but_skip_hidden_test(tmp_path,
     assert len(rows[0]["risk_scores"]) == 30
     assert rows[0]["frame_indices"] == list(range(30))
     assert rows[0]["target"] is True
+    assert rows[0]["abnormal_start_frame"] == 8
+    assert isinstance(rows[0]["abnormal_start_frame"], int)

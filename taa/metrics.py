@@ -39,6 +39,15 @@ class AnticipationMetric(BaseMetric):
     def set_diagnostics_dir(self, diagnostics_dir):
         self.diagnostics_dir = Path(diagnostics_dir) if diagnostics_dir else None
 
+    @staticmethod
+    def _json_default(value):
+        """Convert NumPy values in annotation metadata to JSON primitives."""
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
     def _write_validation_predictions(self, results):
         if self.diagnostics_dir is None or self.epoch is None:
             return
@@ -67,7 +76,7 @@ class AnticipationMetric(BaseMetric):
                     "abnormal_start_index": result["abnormal_start_ind"],
                     "accident_index": result["accident_ind"],
                 }
-                output.write(json.dumps(row, sort_keys=True) + "\n")
+                output.write(json.dumps(row, sort_keys=True, default=self._json_default) + "\n")
         temporary_path.replace(output_path)
 
     def process(self, data_batch: Sequence[Tuple[Any, Dict]], data_samples: Sequence[Dict]) -> None:
