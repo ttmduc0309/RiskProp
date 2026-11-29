@@ -519,6 +519,15 @@ class RunDiagnosticsHook(Hook):
         )
 
     @staticmethod
+    def _model_ffr_diagnostics(runner):
+        """Read FFR telemetry from the head after the model's train step."""
+        model = getattr(runner, "model", None)
+        while model is not None and hasattr(model, "module"):
+            model = model.module
+        head = getattr(model, "cls_head", None)
+        return getattr(head, "_last_ffr_diagnostics", None)
+
+    @staticmethod
     def _augmentation_metadata(data_sample):
         keys = (
             "crop_bbox",
@@ -584,9 +593,12 @@ class RunDiagnosticsHook(Hook):
             and grad_norm > clip_threshold
         )
 
-        batch_ffr = None
+        model_ffr_diagnostics = self._model_ffr_diagnostics(runner)
+        batch_ffr = model_ffr_diagnostics
         if samples:
-            _, batch_ffr = self._ffr_diagnostics(samples[0])
+            _, sample_batch_ffr = self._ffr_diagnostics(samples[0])
+            if batch_ffr is None:
+                batch_ffr = sample_batch_ffr
         batch_ffr_summary = None
         if batch_ffr:
             count_tensor = batch_ffr["global_positive_count"]
@@ -626,8 +638,14 @@ class RunDiagnosticsHook(Hook):
 
         losses_finite = all(math.isfinite(value) for value in metrics.values())
         sample_records = []
-        for sample in samples:
+        model_sample_diagnostics = {
+            item["sample_index"]: item
+            for item in (model_ffr_diagnostics or {}).get("positive_samples", [])
+        }
+        for sample_index, sample in enumerate(samples):
             sample_ffr, _ = self._ffr_diagnostics(sample)
+            if sample_ffr is None:
+                sample_ffr = model_sample_diagnostics.get(sample_index)
             if not sample_ffr:
                 continue
             sample_values = torch.stack(

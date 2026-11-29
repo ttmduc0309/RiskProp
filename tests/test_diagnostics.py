@@ -91,6 +91,50 @@ def test_batch_diagnostics_omit_full_logits_for_normal_sample(tmp_path):
     assert "risk_logits" not in sample_row
 
 
+def test_batch_diagnostics_read_ffr_from_model_head_after_forward(tmp_path):
+    sample = SimpleNamespace(
+        target=True,
+        video_id="00123",
+        sample_idx=17,
+        filename="/data/nexar/00123.mp4",
+        frame_inds=np.arange(15),
+        clip_len=5,
+        fps=30,
+        crop_bbox=np.array([1, 2, 100, 101]),
+        flip=False,
+    )
+    diagnostics = {}
+    AnticipationHead._future_frame_regularization_loss(
+        torch.tensor([[0.0, 1.0, 3.0]]), [sample], diagnostics=diagnostics
+    )
+    diagnostics["loss_weight"] = 1.5
+    runner = _runner()
+    runner.model = SimpleNamespace(
+        module=SimpleNamespace(
+            cls_head=SimpleNamespace(_last_ffr_diagnostics=diagnostics)
+        )
+    )
+    hook = RunDiagnosticsHook()
+    hook.diagnostics_dir = tmp_path
+
+    hook.after_train_iter(
+        runner,
+        batch_idx=0,
+        data_batch={"data_samples": [sample]},
+        outputs={"loss": torch.tensor(1.0), "loss_ffr": torch.tensor(3.75)},
+    )
+
+    batch_row = json.loads(
+        (tmp_path / "training_batch_metrics_rank_0.jsonl").read_text()
+    )
+    assert batch_row["ffr_batch"]["global_positive_count"] == 1.0
+    sample_row = json.loads(
+        (tmp_path / "training_ffr_sample_metrics_rank_0.jsonl").read_text()
+    )
+    assert sample_row["video_id"] == "00123"
+    assert sample_row["risk_logits"] == [0.0, 1.0, 3.0]
+
+
 def test_gradient_clipping_triggers_logit_trajectory_even_for_small_ffr(tmp_path):
     sample = _sample_with_ffr(torch.tensor([0.0, 0.1, 0.2]))
     hook = RunDiagnosticsHook()

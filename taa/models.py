@@ -326,6 +326,7 @@ class AnticipationHead(BaseHead):
                 cls_scores, data_samples, diagnostics=ffr_diagnostics)
             ffr_diagnostics["loss_weight"] = loss_ffr_weight
             self._attach_ffr_diagnostics(data_samples, ffr_diagnostics)
+            self._last_ffr_diagnostics = ffr_diagnostics
             #loss_mono = self.monotony_loss(cls_scores, data_samples)
             loss_adaptive = self.adaptive_mono_loss(cls_scores, data_samples)
 
@@ -375,6 +376,7 @@ class AnticipationHead(BaseHead):
                 cls_scores, data_samples, diagnostics=ffr_diagnostics)
             ffr_diagnostics["loss_weight"] = loss_ffr_weight
             self._attach_ffr_diagnostics(data_samples, ffr_diagnostics)
+            self._last_ffr_diagnostics = ffr_diagnostics
             loss_adaptive = self.adaptive_mono_loss(cls_scores, data_samples)
 
             # loss weight config
